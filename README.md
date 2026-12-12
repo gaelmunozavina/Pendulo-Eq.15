@@ -1,26 +1,33 @@
-# Péndulo Eq. 15 — Sistema de Control de Motor con ESP32
+# Péndulo — Sistema de Control de Motor DC con ESP32
+Eq. 15
+Daniela Carbajal Sotomayor 23310304
+Jesus Gael Muñoz Aviña 23110193
 
-Sistema de control para un motor DC con encoder en cuadratura, basado en un **ESP32 (MicroPython)** y una **interfaz de escritorio en Python (PySide6 + pyqtgraph)**. Permite:
+Sistema de control para un motor DC con encoder en cuadratura, basado en un ESP32 (MicroPython) y una interfaz de escritorio en Python (PySide6 + pyqtgraph).
+
+## Características
 
 - **Control de velocidad** en lazo abierto (potencia de −100 % a +100 %).
-- **Control de posición angular multivuelta** con *homing* mediante sensor infrarrojo (cero absoluto).
-- **Ejecución y visualización en tiempo real** de perfiles dinámicos de velocidad con control PI.
+- **Control de posición angular multivuelta** (±3600°) con *homing* mediante sensor infrarrojo (cero absoluto).
+- **Perfiles dinámicos de velocidad** (8 tipos) con control **PI + prealimentación**, graficados en tiempo real (RPM objetivo vs. reales).
+- **Seguridad:** paro de emergencia, detección de atasco, autocorrección de polaridad y *timeouts*.
 
 ---
 
 ## Contenido
 
 - [Estructura del repositorio](#estructura-del-repositorio)
-- [Hardware y pines](#hardware-y-pines)
-- [Conexiones](#conexiones)
+- [Hardware y conexiones](#hardware-y-conexiones)
 - [Instalación y puesta en marcha](#instalación-y-puesta-en-marcha)
 - [Uso de la interfaz](#uso-de-la-interfaz)
-- [Protocolo serial (115200 baudios)](#protocolo-serial-115200-baudios)
+- [Protocolo serial](#protocolo-serial-115200-baudios)
 - [Perfiles dinámicos](#perfiles-dinámicos)
-- [Cálculo de la constante de torque (Kt)](#cálculo-de-la-constante-de-torque-kt)
 - [Explicación del control](#explicación-del-control)
+- [Calibración: constante de torque (Kt)](#calibración-constante-de-torque-kt)
 - [Seguridad y manejo de fallos](#seguridad-y-manejo-de-fallos)
-- [Notas](#notas)
+- [Solución de problemas](#solución-de-problemas)
+- [Estado del proyecto y notas](#estado-del-proyecto-y-notas)
+- [Autores y licencia](#autores-y-licencia)
 
 ---
 
@@ -34,45 +41,47 @@ Pendulo-Eq.15/
 │   ├── Proyecto_Motor/
 │   │   ├── main.py                  # Interfaz gráfica (PySide6 + pyqtgraph)
 │   │   ├── MotorControl.py          # Comunicación serial y hilo de lectura
-│   │   ├── GraficasPerfiles.py      # Definición de perfiles de velocidad (Python)
+│   │   ├── GraficasPerfiles.py      # Definición de perfiles (lado PC, sin uso actual)
 │   │   └── Control_PID.code-workspace
 │   ├── Proyecto_Motor.code-workspace
-│   └── .micropico                   # Identificador de proyecto (extensión MicroPico)
+│   └── .micropico
 ├── 3er-parcial/
 │   └── Proyecto_Motor.code-workspace
 └── README.md
 ```
 
 | Archivo | Descripción |
-| --- | --- |
-| `Firmware_ESP32/main.py` | Lectura del encoder por interrupción (doble flanco), sensor IR, ADC de voltaje, *homing*, control de posición, control PI de velocidad y generación de perfiles. |
+|---|---|
+| `Firmware_ESP32/main.py` | Encoder por interrupción (doble flanco), sensor IR, ADC de voltaje, *homing*, control de posición, PI de velocidad y generación de perfiles. |
 | `Proyecto_Motor/main.py` | Ventana principal: conexión, controles de velocidad/posición/perfiles, gráfica en tiempo real, monitor serial e indicadores de estado. |
-| `Proyecto_Motor/MotorControl.py` | Clase `MotorControl`: abre el puerto serial, lee en un hilo en segundo plano, envía comandos y notifica a la interfaz mediante *callbacks*. |
+| `Proyecto_Motor/MotorControl.py` | Clase `MotorControl`: abre el puerto serial, lee en un hilo, envía comandos y notifica a la interfaz mediante *callbacks*. |
 | `Proyecto_Motor/GraficasPerfiles.py` | Clase `GraficasPerfiles` con la definición matemática de los 8 perfiles y sus límites de referencia. |
 
 ---
 
-## Hardware y pines
+## Hardware y conexiones
+
+### Lista de materiales
+
+| Componente | Modelo / especificación |
+|---|---|
+| Microcontrolador | ESP32 |
+| Driver del motor | Puente H (L298N o similar) |
+| Motor | DC con encoder en cuadratura <!-- completar modelo y voltaje --> |
+| Sensor de cero | Sensor infrarrojo (salida digital) |
+| Lectura de voltaje | Divisor resistivo <!-- completar valores --> |
+
+### Pines
 
 | Función | Pin ESP32 | Detalle |
-| --- | --- | --- |
+|---|---|---|
 | Enable del puente H (PWM) | `GPIO 4` | PWM a 20 kHz |
 | Dirección IN1 | `GPIO 16` | Salida digital |
 | Dirección IN2 | `GPIO 17` | Salida digital |
 | Encoder canal A | `GPIO 33` | Interrupción en ambos flancos, `PULL_UP` |
 | Encoder canal B | `GPIO 25` | `PULL_UP` |
 | Sensor infrarrojo (homing) | `GPIO 18` | `PULL_UP`, detecta en nivel bajo |
-| Lectura de voltaje | `GPIO 32` | ADC con atenuación `ATTN_11DB` |
-
-**Parámetros relevantes:**
-
-- Resolución del encoder: `PULSOS_VUELTA_POS = 778` pulsos por vuelta (con doble flanco).
-- Tolerancia de posición: `±1.5°`.
-- Mínimo PWM útil compensado por software: `44 %` (zona muerta del motor).
-
----
-
-## Conexiones
+| Lectura de voltaje | `GPIO 32` | ADC con atenuación `ATTN_11DB` (≈ 0–3.1 V) |
 
 ### Diagrama de bloques
 
@@ -89,196 +98,140 @@ Pendulo-Eq.15/
                       │                              │   │                           │
                       │  GPIO 18 ◄── Salida IR ──────┼───┼── Sensor infrarrojo ◄─────┘ (marca de cero)
                       │  GPIO 32 ◄── Divisor de V ───┼───┘   (lectura de voltaje)
-                      │  GND ────────────────────────┼──── GND común (ESP32, puente H, sensores)
+                      │  GND ────────────────────────┼──── GND común
                       └──────────────────────────────┘
         Fuente del motor ──► Alimentación del puente H (+V motor y GND)
 ```
 
-### Tabla de conexiones
+| Señal | Destino | Observaciones |
+|---|---|---|
+| ENA | Enable del puente H | Duty de 0 a 65535. |
+| IN1 / IN2 | Dirección | `1/0` un sentido, `0/1` el contrario, `0/0` motor libre. |
+| Encoder A / B | Canales del encoder | A genera la interrupción; B define el sentido. |
+| Sensor IR | Salida digital | "Detectado" = nivel bajo (0). |
+| Voltaje | Divisor resistivo | **No conectar la fuente del motor directo al pin.** |
+| GND | Tierra común | Compartida entre ESP32, puente H, encoder y sensor. |
 
-| Señal | Origen / Destino | Pin ESP32 | Observaciones |
-| --- | --- | --- | --- |
-| ENA | Entrada *enable* del puente H | `GPIO 4` | PWM a 20 kHz; controla la potencia (duty de 0 a 65535). |
-| IN1 | Entrada de dirección 1 | `GPIO 16` | `IN1=1, IN2=0` → giro en un sentido. |
-| IN2 | Entrada de dirección 2 | `GPIO 17` | `IN1=0, IN2=1` → giro contrario; ambos en 0 → motor libre/detenido. |
-| Encoder A | Canal A del encoder | `GPIO 33` | `PULL_UP`; genera la interrupción en ambos flancos. |
-| Encoder B | Canal B del encoder | `GPIO 25` | `PULL_UP`; define el sentido de giro. |
-| Sensor IR | Salida digital del sensor | `GPIO 18` | `PULL_UP`; se considera "detectado" en nivel bajo (0). |
-| Voltaje | Divisor resistivo de la fuente | `GPIO 32` | ADC con `ATTN_11DB` (rango aprox. 0–3.1 V). **No conectar la fuente del motor directo al pin.** |
-| GND | Tierra común | `GND` | Debe compartirse entre ESP32, puente H, encoder y sensor. |
+> ⚠️ **Importante:** los pines del ESP32 trabajan a 3.3 V. Alimenta el encoder y el sensor IR de forma compatible (o usa adaptación de nivel) y verifica el divisor de voltaje antes de conectar la fuente del motor.
 
-> **Importante:** los pines de la ESP32 trabajan a 3.3 V. Alimenta el encoder y el sensor IR de forma compatible con 3.3 V (o usa adaptación de nivel) y verifica el divisor de voltaje antes de conectar la fuente del motor.
+### Parámetros del sistema
+
+| Parámetro | Valor | Dónde |
+|---|---|---|
+| Resolución del encoder | `PULSOS_VUELTA_POS = 778` pulsos/vuelta (doble flanco) | Firmware |
+| Tolerancia de posición | ±1.5° | Firmware |
+| PWM mínimo útil (zona muerta) | 44 % | Firmware |
+| Kp / Ki (velocidad) | 0.35 / 0.45 | Firmware |
+| Límite integral (anti-windup) | ±35 % | Firmware |
+| Prealimentación | 65 % a 150 RPM | Firmware |
+
+---
 
 ## Instalación y puesta en marcha
 
 ### 1. Firmware (ESP32)
 
 1. Instala MicroPython en la ESP32.
-2. Carga `2do-parcial/Firmware_ESP32/main.py` en la placa (por ejemplo con la extensión **MicroPico** / Thonny / `mpremote`).
-3. Al encender o reiniciar, el firmware ejecuta automáticamente el *homing* y entra en `MODO_POSICION`.
+2. Carga `2do-parcial/Firmware_ESP32/main.py` en la placa (MicroPico, Thonny o `mpremote`).
+3. Al encender o reiniciar, el firmware ejecuta el *homing* y entra en `MODO_POSICION`.
 
 ```bash
-# Ejemplo con mpremote
 mpremote connect <PUERTO> cp 2do-parcial/Firmware_ESP32/main.py :main.py
 ```
 
 ### 2. Interfaz en PC
 
-Requisitos: **Python 3.x** con las dependencias:
+Requisitos: **Python 3.x**.
 
 ```bash
+git clone https://github.com/gaelmunozavina/Pendulo-Eq.15.git
+cd Pendulo-Eq.15/2do-parcial/Proyecto_Motor
 pip install PySide6 pyqtgraph pyserial
-```
-
-Ejecución:
-
-```bash
-cd 2do-parcial/Proyecto_Motor
 python main.py
 ```
 
----
+
 
 ## Uso de la interfaz
 
 1. **Conexión:** selecciona el puerto COM, pulsa *Actualizar* si no aparece y luego *Conectar*.
-2. **Control de velocidad:** ajusta el *slider* de potencia (−100 % a 100 %) y pulsa *Aplicar potencia*. *DETENER* manda la potencia a 0.
-3. **Control de posición:** define el ángulo objetivo (−3600° a 3600°, es decir, hasta 10 vueltas por cada lado) y pulsa *Ir a posición*. *Buscar cero (Homing)* repite la búsqueda de la marca de referencia.
-4. **Perfiles dinámicos:** elige un perfil en la lista y pulsa *Ejecutar perfil*. La interfaz envía `L` para entrar al modo gráficas y después la clave del perfil.
+2. **Control de velocidad:** ajusta el *slider* (−100 % a 100 %) y pulsa *Aplicar potencia*. *DETENER* manda la potencia a 0.
+3. **Control de posición:** define el ángulo objetivo (−3600° a 3600°) y pulsa *Ir a posición*. *Buscar cero (Homing)* repite la búsqueda de la marca de referencia.
+4. **Perfiles dinámicos:** elige un perfil y pulsa *Ejecutar perfil*. La interfaz envía `L` para entrar al modo gráficas y después la clave del perfil.
 5. **Paro de emergencia:** envía `X` y detiene el motor en cualquier modo.
-6. **Monitoreo:** la gráfica muestra RPM objetivo vs. RPM reales en tiempo real, el monitor serial registra la comunicación (`TX:` / `RX:`) y el panel de estado indica modo, RPM, potencia y posición.
+6. **Monitoreo:** gráfica en tiempo real (RPM objetivo vs. reales), monitor serial (`TX:` / `RX:`) y panel de estado (modo, RPM, potencia, posición).
 
 ---
 
 ## Protocolo serial (115200 baudios)
 
-Los comandos se envían como texto terminado en salto de línea y el firmware los convierte a mayúsculas.
+Los comandos son texto terminado en salto de línea; el firmware los convierte a mayúsculas.
 
-### Comandos globales
+**Globales**
 
 | Comando | Acción |
-| --- | --- |
+|---|---|
 | `X` | Paro de emergencia. |
 | `E` | Prueba manual del encoder (4 s, fuera de `MODO_GRAFICAS`). |
 
-### `MODO_POSICION`
+**`MODO_POSICION`**
 
 | Comando | Acción |
-| --- | --- |
-| `<número>` (ej. `90`, `-90`, `720`) | Mueve el motor al ángulo absoluto indicado (multivuelta). Acepta un nuevo objetivo mientras se mueve. |
+|---|---|
+| `<número>` (ej. `90`, `-90`, `720`) | Mueve al ángulo absoluto indicado (multivuelta). Acepta nuevo objetivo en movimiento. |
 | `C`, `CERO` o `G` | Repite el *homing*. |
 | `L` | Cambia a `MODO_GRAFICAS`. |
 | `Q` o `SALIR` | Cambia a `MODO_VELOCIDAD`. |
 
-### `MODO_VELOCIDAD`
+**`MODO_VELOCIDAD`**
 
 | Comando | Acción |
-| --- | --- |
-| `<número>` o `V<número>` | Establece la potencia (limitada a −100…100). |
+|---|---|
+| `<número>` o `V<número>` | Establece la potencia (−100…100). |
 | `P` o `V` | Detiene el motor. |
-| `G`, `C` o `CERO` | Ejecuta el *homing* y pasa a `MODO_POSICION`. |
+| `G`, `C` o `CERO` | *Homing* y paso a `MODO_POSICION`. |
 | `L` | Cambia a `MODO_GRAFICAS`. |
 
-### `MODO_GRAFICAS`
+**`MODO_GRAFICAS`**
 
 | Comando | Acción |
-| --- | --- |
+|---|---|
 | `T`, `S`, `R`, `L`, `C`, `E`, `D`, `B` | Ejecuta el perfil correspondiente. |
 | `X`, `Q` o `P` (durante un perfil) | Interrumpe el perfil. |
 | `Q` o `SALIR` | Regresa a `MODO_POSICION`. |
 
-Durante un perfil, el firmware transmite líneas CSV (una cada ~40 ms) con el formato:
+Durante un perfil, el firmware transmite líneas CSV (una cada ~40 ms):
 
 ```
 RPM_Objetivo,RPM_Reales,Cero,TopeSup,TopeInf
 ```
 
-`MotorControl.py` detecta las líneas de 5 valores numéricos como datos para la gráfica; cualquier otra línea se muestra como mensaje en el monitor.
+`MotorControl.py` detecta las líneas de 5 valores numéricos como datos de gráfica; cualquier otra línea se muestra como mensaje en el monitor.
 
 ---
 
 ## Perfiles dinámicos
 
-| Clave | Perfil | Descripción (firmware) |
-| --- | --- | --- |
+| Clave | Perfil | Descripción |
+|---|---|---|
 | `T` | Trapecio | 0 → 120 RPM (rampa 1 s), meseta 1.5 s, bajada 1 s, pausa 0.8 s. 5 repeticiones. |
 | `S` | Senoide | 120·sen(2πt/2.5), 5 periodos. |
-| `R` | Ruido blanco | Valores aleatorios entre −120 y 120 RPM cada 350 ms (valores < 20 RPM se anulan). 5 bloques de 2 s. |
+| `R` | Ruido blanco | Valores aleatorios entre −120 y 120 RPM cada 350 ms (< 20 RPM se anulan). 5 bloques de 2 s. |
 | `L` | Rampa lineal | 0 → 135 RPM en 4.5 s, pausa 1 s. 3 repeticiones. |
 | `C` | Onda cuadrada | +110 / 0 / −110 / 0 RPM. 5 ciclos. |
 | `E` | Exponencial | Crecimiento exponencial hasta 135 RPM en 3.5 s, pausa 0.8 s. 3 repeticiones. |
 | `D` | Diente de sierra | 0 → 120 RPM en 1.8 s, pausa 0.5 s. 5 repeticiones. |
-| `B` | Campana de Gauss | Pulso gaussiano de 120 RPM de pico y 2.2 s de duración. 5 repeticiones. |
+| `B` | Campana de Gauss | Pulso gaussiano de 120 RPM de pico y 2.2 s. 5 repeticiones. |
 
-Los topes de referencia graficados son `+150 / −150 RPM` (`+150 / 0` para los perfiles `L` y `E`).
-
----
-
-## Cálculo de la constante de torque (Kt)
-
-### Modelo del motor DC
-
-$$V = R\,i + L\frac{di}{dt} + K_e\,\omega \qquad\qquad J\frac{d\omega}{dt} = K_t\,i - b\,\omega - \tau_c$$
-
-En unidades del SI, la constante de torque y la de fuerza contraelectromotriz son numéricamente iguales: **Kt = Ke** (N·m/A = V·s/rad). Por eso Kt puede obtenerse midiendo voltaje y velocidad.
-
-### Datos que se obtienen del sistema
-
-| Dato | Cómo se obtiene |
-| --- | --- |
-| Velocidad ω (rad/s) | Del encoder: `rpm = (Δpulsos / 778) · 60 / Δt` (lo calcula el firmware) y `ω = rpm · 2π / 60`. |
-| Voltaje aplicado V (V) | Con multímetro en las terminales del motor (o con el ADC del `GPIO 32` mediante divisor calibrado). |
-| Corriente en vacío I₀ (A) | Con multímetro en serie con la alimentación del motor. |
-| Resistencia de armadura R (Ω) | Con multímetro en las terminales del motor (rotor bloqueado o varias posiciones del eje). |
-
-### Método 1 — Prueba en vacío (un punto)
-
-En régimen permanente y sin carga, la corriente es pequeña (solo vence la fricción), por lo que:
-
-$$K_t = K_e = \frac{V - I_0 R}{\omega}$$
-
-### Método 2 — Rotor bloqueado
-
-Con el rotor bloqueado (ω = 0) y un voltaje bajo para no dañar el motor:
-
-$$I_{stall} = \frac{V}{R} \qquad\qquad K_t = \frac{\tau_{stall}}{I_{stall}}$$
-
-donde el par de bloqueo τ_stall se mide con un brazo de palanca y una báscula (τ = F·d) o se toma de la hoja de datos.
-
-### Método 3 — Regresión con varios puntos (recomendado)
-
-Se varía la potencia del motor (por ejemplo 20, 30, 40, 50, 60 %), se espera a que la velocidad se estabilice y se registra cada punto. Como `V − I₀R = Ke·ω`, la pendiente de la recta es la constante buscada.
-
-### Tabla de datos medidos (completar)
-
-| # | Potencia (%) | V (V) | I₀ (A) | RPM medidas | ω (rad/s) | V − I₀·R (V) | Kt = (V − I₀R)/ω (N·m/A) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | ___ | ___ | ___ | ___ | ___ | ___ | ___ |
-| 2 | ___ | ___ | ___ | ___ | ___ | ___ | ___ |
-| 3 | ___ | ___ | ___ | ___ | ___ | ___ | ___ |
-| 4 | ___ | ___ | ___ | ___ | ___ | ___ | ___ |
-| 5 | ___ | ___ | ___ | ___ | ___ | ___ | ___ |
-
-- Resistencia medida: **R = ___ Ω**
-- **Kt promedio = ___ N·m/A**  (o pendiente de la regresión lineal = ___ N·m/A)
-
-### Ejemplo de cálculo (sustituir con los datos propios)
-
-1. Convertir las RPM medidas: `ω = RPM · 2π / 60 = ___ rad/s`.
-2. Restar la caída en la resistencia: `V − I₀·R = ___ − (___ · ___) = ___ V`.
-3. Dividir: `Kt = ___ / ___ = ___ N·m/A`.
-
-> **Nota:** el firmware solo mide velocidad (encoder) y voltaje (ADC); no mide corriente, por lo que I₀ debe medirse con un multímetro externo. Si el motor trae hoja de datos, compara el Kt calculado con el valor nominal.
+Topes de referencia graficados: `+150 / −150 RPM` (`+150 / 0` para `L` y `E`).
 
 ---
 
 ## Explicación del control
 
-El sistema usa **tres estrategias**, una por modo de operación:
+### 1. Velocidad: PI con prealimentación (`MODO_GRAFICAS`)
 
-### 1. Control de velocidad: PI con prealimentación (`MODO_GRAFICAS`)
-
-Se ejecuta cada ~30–40 ms mientras corre un perfil. Diagrama de bloques:
+Se ejecuta cada ~30–40 ms mientras corre un perfil.
 
 ```
                          ┌─ Prealimentación: (rpm_obj / 150) · 65 % ──────────┐
@@ -291,38 +244,35 @@ rpm_obj ──►(+)─ error ──►├─ Proporcional:   Kp · error   (Kp 
 ```
 
 **Ley de control:**
+```math
+u = \underbrace{\frac{r}{150}\cdot 65}_{\text{prealimentación}} + K_p\,e + \underbrace{\mathrm{sat}_{\pm 35}\!\left(\int K_i\,e\,dt\right)}_{\text{integral con anti-windup}}, \qquad e = r - \omega_{filtrada}
+```
+- **Medición:** RPM a partir de la diferencia de pulsos (778 pulsos/vuelta), filtradas con `rpm = 0.45·rpm_anterior + 0.55·rpm_instantánea`.
+- **Prealimentación:** aporta la potencia aproximada para la velocidad pedida; el PI solo corrige el error residual.
+- **Integral:** elimina el error en estado estacionario (fricción, carga, variaciones de voltaje), limitada a ±35 %.
+- **Zona muerta:** `mover_motor()` mapea 0–100 % al rango 44–100 % de PWM para que el motor arranque con comandos pequeños.
+- **Parada:** si la referencia es < 1 RPM, se anula el integrador y se apaga el motor.
 
-$$u = \underbrace{\frac{r}{150}\cdot 65}_{\text{prealimentación}} + K_p\,e + \underbrace{\mathrm{sat}_{\pm35}\!\left(\int K_i\,e\,dt\right)}_{\text{integral con anti-windup}}, \qquad e = r - \omega_{filtrada}$$
+### 2. Posición: lazo cerrado por tramos (`MODO_POSICION`)
 
-- **Medición:** las RPM se calculan con la diferencia de pulsos del encoder (778 pulsos/vuelta) y se filtran con `rpm = 0.45·rpm_anterior + 0.55·rpm_instantánea`, lo que reduce el ruido de cuantización.
-- **Prealimentación:** aporta la potencia aproximada que necesita la velocidad pedida (65 % a 150 RPM), de modo que el PI solo corrige el error residual y la respuesta es más rápida.
-- **Acción proporcional:** reacciona de inmediato al error actual.
-- **Acción integral:** elimina el error en estado estacionario causado por fricción, carga y variaciones de voltaje. El acumulado se limita a ±35 % (*anti-windup*) para que no se sature durante cambios bruscos del perfil.
-- **Zona muerta del motor:** `mover_motor()` compensa el PWM mínimo útil (44 %), mapeando la potencia de 0–100 % al rango 44–100 % del PWM, para que el motor realmente arranque con comandos pequeños.
-- **Parada:** si la referencia es menor a 1 RPM, se anula el integrador y se apaga el motor.
+La posición se calcula como `grados = pulsos / 778 · 360` (con memoria, admite varias vueltas). El error `e = objetivo − posición` define la potencia:
 
-### 2. Control de posición: lazo cerrado por tramos (`MODO_POSICION`)
-
-- La posición absoluta se obtiene del encoder: `grados = pulsos / 778 · 360` (con memoria, por lo que admite varias vueltas).
-- El error `e = objetivo − posición` determina la potencia aplicada por zonas:
-
-| Error \|e\| | Potencia |
-| --- | --- |
+| \|e\| | Potencia |
+|---|---|
 | > 75° | 42 % (rápida) |
 | 28° a 75° | 36 % (media) |
 | ≤ 28° | 32 % (lenta) |
 
-- El signo del error define el sentido de giro y, al llegar a `±1.5°`, se aplica un **frenado activo** breve (potencia inversa durante ~16 ms) y se detiene el motor.
-- Si el encoder deja de generar pulsos más de 200 ms, la potencia se sube a un mínimo de 52 % para vencer la fricción estática.
+Al llegar a ±1.5° se aplica un **frenado activo** (~16 ms de potencia inversa) y se detiene. Si el encoder no genera pulsos por más de 200 ms, la potencia sube a un mínimo de 52 % para vencer la fricción estática.
 
 ### 3. Referencia de cero: *homing* (`buscar_y_fijar_cero`)
 
-1. Gira lentamente (≈38 % de potencia) hasta salir de la zona del sensor IR, si ya estaba sobre ella.
-2. Continúa hasta detectar la marca del sensor (`GPIO 18` en nivel bajo, con doble lectura para filtrar rebotes).
+1. Gira lento (≈ 38 %) hasta salir de la zona del sensor IR, si estaba sobre ella.
+2. Continúa hasta detectar la marca (`GPIO 18` en nivel bajo, con doble lectura antirrebote).
 3. Frena, reinicia el contador del encoder y aplica un ajuste fino opcional (`OFFSET_CERO_GRADOS`).
 4. Fija la posición de referencia en **0.0°**.
 
-### Flujo general del sistema
+### Flujo general
 
 ```
 Encendido ──► Homing ──► MODO_POSICION ◄──► MODO_VELOCIDAD
@@ -330,18 +280,81 @@ Encendido ──► Homing ──► MODO_POSICION ◄──► MODO_VELOCIDAD
                               └──────► MODO_GRAFICAS (perfil con PI) ──► CSV por serial ──► Gráfica en PC
 ```
 
-## Seguridad y manejo de fallos
+---
 
-- **Paro de emergencia** (`X`) disponible en todos los modos, incluso durante un movimiento o un perfil.
-- **Detección de atasco:** si no hay pulsos del encoder durante 1.8 s mientras el motor se mueve, se detiene.
-- **Autocorrección de polaridad:** si el error angular crece más de 45° respecto al inicial, el firmware invierte el signo del encoder una vez; si vuelve a crecer, se detiene y avisa que se revise el cableado.
-- **Timeouts** en el *homing* (12 s por fase) y en el movimiento de posición (20 s).
-- **Filtro antirrebote** por software en el encoder (40 µs mínimos entre pulsos).
+## Calibración: constante de torque (Kt)
+
+### Modelo del motor DC
+
+$$
+V = R\,i + L\frac{di}{dt} + K_e\,\omega \qquad\qquad J\frac{d\omega}{dt} = K_t\,i - b\,\omega - \tau_c
+$$
+
+En el SI, **Kt = Ke** (N·m/A = V·s/rad), por lo que Kt puede obtenerse midiendo voltaje y velocidad.
+
+### Datos necesarios
+
+| Dato | Cómo se obtiene |
+|---|---|
+| Velocidad ω (rad/s) | Del encoder: `rpm = (Δpulsos / 778) · 60 / Δt`; `ω = rpm · 2π / 60`. |
+| Voltaje V | Multímetro en las terminales del motor, o ADC del `GPIO 32` con divisor calibrado. |
+| Corriente en vacío I₀ | Multímetro en serie con la alimentación. |
+| Resistencia de armadura R | Multímetro en las terminales (rotor bloqueado o varias posiciones del eje). |
+
+> El firmware solo mide velocidad y voltaje, **no corriente**; I₀ debe medirse externamente.
+
+### Métodos
+
+**1. Prueba en vacío (un punto)**
+
+$$
+K_t = K_e = \frac{V - I_0 R}{\omega}
+$$
+
+**2. Rotor bloqueado** (con voltaje bajo para no dañar el motor)
+
+$$
+I_{stall} = \frac{V}{R} \qquad\qquad K_t = \frac{\tau_{stall}}{I_{stall}}
+$$
+
+El par τ_stall se mide con brazo de palanca y báscula (τ = F·d) o se toma de la hoja de datos.
+
+**3. Regresión con varios puntos (recomendado)**
+
+Se varía la potencia (p. ej. 20, 30, 40, 50, 60 %), se espera a que la velocidad se estabilice y se registra cada punto. Como `V − I₀R = Ke·ω`, la pendiente de la recta es la constante buscada.
+
+### Resultados medidos
+
+<!-- Completa con tus mediciones o mueve esta plantilla a docs/calibracion.md -->
+
+| # | Potencia (%) | V (V) | I₀ (A) | RPM | ω (rad/s) | V − I₀R (V) | Kt (N·m/A) |
+|---|---|---|---|---|---|---|---|
+| 1 | | | | | | | |
+| 2 | | | | | | | |
+| 3 | | | | | | | |
+
+- Resistencia medida: **R = ___ Ω**
+- **Kt = ___ N·m/A** (promedio o pendiente de la regresión). Compáralo con el valor de la hoja de datos, si existe.
 
 ---
 
-## Notas
+## Seguridad y manejo de fallos
 
-- Los archivos `.code-workspace` apuntan a rutas locales del equipo original; ajústalos a tu entorno si los vas a abrir en VS Code.
-- `GraficasPerfiles.py` define los perfiles del lado de la PC, pero la interfaz actual (`main.py`) no lo importa: los perfiles que se grafican son los generados y ejecutados por el firmware.
-- La carpeta `3er-parcial/` contiene por ahora únicamente el archivo de workspace.
+- **Paro de emergencia** (`X`) disponible en todos los modos.
+- **Detección de atasco:** sin pulsos del encoder durante 1.8 s con el motor en movimiento, se detiene.
+- **Autocorrección de polaridad:** si el error angular crece más de 45° respecto al inicial, el firmware invierte el signo del encoder una vez; si vuelve a crecer, se detiene y avisa que se revise el cableado.
+- **Timeouts:** 12 s por fase en el *homing* y 20 s en el movimiento de posición.
+- **Antirrebote por software** en el encoder (mínimo 40 µs entre pulsos).
+
+---
+
+## Solución de problemas
+
+| Síntoma | Posible causa / solución |
+|---|---|
+| El puerto COM no aparece | Revisa el cable USB (que sea de datos), el driver del chip USB-serial y pulsa *Actualizar*. |
+| El motor no arranca con potencias bajas | Es la zona muerta (< 44 % de PWM); el firmware ya la compensa, revisa la alimentación del puente H. |
+| El motor gira al revés o se detiene avisando de cableado | Invierte los canales A/B del encoder o IN1/IN2. |
+| El *homing* no termina | Verifica el sensor IR (`GPIO 18`), su alimentación a 3.3 V y la marca de referencia. |
+| La gráfica no se actualiza | Confirma que estás en `MODO_GRAFICAS` y a 115200 baudios. |
+
