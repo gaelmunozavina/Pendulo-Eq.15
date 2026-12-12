@@ -34,11 +34,12 @@ class MotorControl:
         self.posicion = 0.0
         self.posicion_objetivo = 0.0
 
-        # Telemetría del sensor ACS712 / torque
+        # Telemetría del sensor ACS712 / torque / modo péndulo
         self.voltaje = 0.0
         self.corriente = 0.0
         self.torque = 0.0
         self.torque_objetivo = 0.0
+        self.torque_pendulo = 0.0
         self.kt = float(kt_nm_por_a)
 
         self.modo_motor = "velocidad"
@@ -92,6 +93,7 @@ class MotorControl:
                     "corriente": self.corriente,
                     "torque": self.torque,
                     "torque_objetivo": self.torque_objetivo,
+                    "torque_pendulo": self.torque_pendulo,
                     "kt": self.kt,
                     "modo": self.modo_motor,
                     "conectado": self.esta_conectado()
@@ -148,7 +150,7 @@ class MotorControl:
             return False
 
     # ======================================================
-    # ENVIO DE COMANDOS Y CALIBRACION / TORQUE
+    # ENVIO DE COMANDOS Y CALIBRACION / TORQUE / PENDULO
     # ======================================================
 
     def enviar_comando(self, comando, texto_monitor=None):
@@ -246,6 +248,13 @@ class MotorControl:
         self.notificar_telemetria()
         return self.enviar_comando("STOP")
 
+    def iniciar_modo_pendulo(self):
+        with self.lock:
+            self.torque_objetivo = 0.0
+            self.modo_motor = "pendulo"
+        self.actualizar_estado()
+        return self.enviar_comando("PENDULO", texto_monitor="PENDULO (180° -> balanceo -> 0°)")
+
     # ======================================================
     # LECTURA SERIAL DEL ESP32
     # ======================================================
@@ -307,7 +316,7 @@ class MotorControl:
 
         else:
 
-            if not linea.startswith(("POS:", "VOLT:", "CURR:", "TORQ:", "TOBJ:")):
+            if not linea.startswith(("POS:", "VOLT:", "CURR:", "TORQ:", "TOBJ:", "PEND_TAU:")):
                 self.mensaje("RX: " + linea)
 
             self._interpretar_mensaje_estado(linea)
@@ -368,6 +377,20 @@ class MotorControl:
                 actualizado = True
                 telemetria_actualizada = True
 
+            match_pend_tau = re.search(r"^PEND_TAU:([+-]?\d+(?:\.\d+)?)$", limpia)
+            if match_pend_tau:
+                self.torque_pendulo = float(match_pend_tau.group(1))
+                actualizado = True
+
+            if "[PENDULO]" in limpia:
+                self.modo_motor = "pendulo"
+                actualizado = True
+
+            if "Completado en 0.0 deg" in limpia:
+                self.posicion = 0.0
+                self.modo_motor = "posicion"
+                actualizado = True
+
             match_kt = re.search(r"Kt actualizado a\s*([+-]?\d+(?:\.\d+)?)", limpia)
             if match_kt:
                 self.kt = float(match_kt.group(1))
@@ -426,7 +449,7 @@ class MotorControl:
                 self.torque_objetivo = 0.0
                 self.rpm_objetivo = 0.0
                 self.rpm_real = 0.0
-                if self.modo_motor == "torque":
+                if self.modo_motor in ("torque", "pendulo"):
                     self.modo_motor = "velocidad"
                 actualizado = True
                 telemetria_actualizada = True
@@ -494,6 +517,7 @@ class MotorControl:
             self.corriente = 0.0
             self.torque = 0.0
             self.torque_objetivo = 0.0
+            self.torque_pendulo = 0.0
 
         self.mensaje("Controlador desconectado.")
         self.notificar_telemetria()
