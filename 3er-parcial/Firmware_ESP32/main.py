@@ -63,6 +63,11 @@ KI_CORRIENTE = 180.0
 INTEGRAL_CORRIENTE_MAX = 150.0
 PERIODO_CONTROL_TORQUE_MS = 10
 
+# Parámetros del Modo Péndulo (0° arriba, 180° abajo)
+ANGULO_PENDULO_ABAJO = 180.0
+RANGO_BALANCEO_PENDULO_DEG = 20.0   # Oscila entre 160° y 200° (±20° en torno a 180°)
+CICLOS_BALANCEO_PENDULO = 3
+
 # ==========================================================
 # INICIALIZACION DE HARDWARE
 # ==========================================================
@@ -102,6 +107,9 @@ modo_torque_activo = False
 torque_objetivo_nm = 0.0
 integral_corriente = 0.0
 ultimo_control_torque_ms = 0
+
+torque_estimado_pendulo = 0.0
+corriente_pico_pendulo = 0.0
 
 # ==========================================================
 # INTERRUPCION Y LECTURA DEL ENCODER (DOBLE FLANCO)
@@ -514,6 +522,129 @@ def ir_a_posicion(objetivo):
     print(f"Posicion final con memoria: {posicion_estimada:.1f} grados (Caratula reloj: {posicion_estimada % 360.0:.1f} grados)")
 
 # ==========================================================
+# MODO PENDULO (BALANCEO EN 180 DEG Y SUBIDA A 0 DEG)
+# ==========================================================
+
+def _cancelado_por_serial():
+    cmd = leer_linea_serial()
+    if cmd in ("X", "STOP", "S"):
+        mover_motor(0)
+        return True
+    return False
+
+def _ir_a_angulo_pendulo(angulo_obj, pot_max=40.0, tol_deg=2.0, timeout_ms=9000):
+    global posicion_estimada
+    t0 = time.ticks_ms()
+    ultimo_sentido = 0
+
+    while True:
+        if _cancelado_por_serial():
+            return False
+        if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
+            mover_motor(0)
+            return False
+
+        posicion_estimada = calcular_grados_absolutos()
+        error = angulo_obj - posicion_estimada
+        if abs(error) <= tol_deg:
+            frenar_motor(ultimo_sentido * SENTIDO_GIRO_POS)
+            mover_motor(0)
+            return True
+
+        abs_err = abs(error)
+        if abs_err > 60.0:
+            pot = min(pot_max, POTENCIA_RAPIDA)
+        elif abs_err > 20.0:
+            pot = min(pot_max, POTENCIA_MEDIA)
+        else:
+            pot = min(pot_max, POTENCIA_LENTA)
+
+        if error < 0:
+            pot = -pot
+            ultimo_sentido = -1
+        else:
+            ultimo_sentido = 1
+
+        mover_motor_pos(pot)
+        time.sleep_ms(15)
+
+def ejecutar_modo_pendulo():
+    global posicion_estimada, modo_actual, modo_torque_activo
+    global torque_estimado_pendulo, corriente_pico_pendulo
+
+    modo_torque_activo = False
+    mover_motor(0)
+    time.sleep_ms(150)
+
+    print("[PENDULO] Paso 1: Bajando objeto a la parte inferior (180.0 deg)...")
+    if not _ir_a_angulo_pendulo(ANGULO_PENDULO_ABAJO, pot_max=38.0, tol_deg=2.0, timeout_ms=10000):
+        print("[PENDULO] Detenido o timeout al bajar a 180.0 deg.")
+        return
+
+    time.sleep_ms(250)
+    ang_izq = ANGULO_PENDULO_ABAJO - RANGO_BALANCEO_PENDULO_DEG
+    ang_der = ANGULO_PENDULO_ABAJO + RANGO_BALANCEO_PENDULO_DEG
+
+    muestras_torq = []
+    max_corr = 0.0
+
+    print(f"[PENDULO] Paso 2: Balanceando {CICLOS_BALANCEO_PENDULO} ciclos ({ang_izq:.0f}..{ang_der:.0f} deg)...")
+
+    for ciclo in range(1, CICLOS_BALANCEO_PENDULO + 1):
+        print(f"[PENDULO] Ciclo {ciclo}/{CICLOS_BALANCEO_PENDULO}")
+        for destino in (ang_izq, ang_der):
+            t_osc = time.ticks_ms()
+            while True:
+                if _cancelado_por_serial():
+                    print("[PENDULO] Cancelado durante el balanceo.")
+                    return
+                if time.ticks_diff(time.ticks_ms(), t_osc) > 3500:
+                    break
+
+                posicion_estimada = calcular_grados_absolutos()
+                error = destino - posicion_estimada
+                if abs(error) <= 2.5:
+                    break
+
+                _, corr_f, torq_f = leer_corriente_y_voltaje(8)
+                if abs(corr_f) > max_corr:
+                    max_corr = abs(corr_f)
+                if abs(torq_f) > 0.0:
+                    muestras_torq.append(abs(torq_f))
+
+                pot = 38.0 if abs(error) > 10.0 else 33.0
+                if error < 0:
+                    pot = -pot
+                mover_motor_pos(pot)
+                time.sleep_ms(20)
+
+    mover_motor(0)
+    time.sleep_ms(250)
+
+    if muestras_torq:
+        torque_estimado_pendulo = sum(muestras_torq) / len(muestras_torq)
+    else:
+        torque_estimado_pendulo = max_corr * abs(KT_NM_POR_A)
+
+    corriente_pico_pendulo = max_corr
+
+    print(
+        f"[PENDULO] Torque estimado = {torque_estimado_pendulo:.4f} N*m | "
+        f"Corriente pico = {corriente_pico_pendulo:.3f} A"
+    )
+    print(f"PEND_TAU:{torque_estimado_pendulo:.4f}")
+
+    print("[PENDULO] Paso 3: Subiendo objeto hasta el punto superior (0.0 deg)...")
+    if _ir_a_angulo_pendulo(0.0, pot_max=45.0, tol_deg=2.0, timeout_ms=10000):
+        posicion_estimada = calcular_grados_absolutos()
+        print(f"POS:{posicion_estimada:.1f}")
+        print("[PENDULO] Completado en 0.0 deg (parte superior).")
+    else:
+        print("[PENDULO] No se completo la subida a 0.0 deg.")
+
+    modo_actual = "MODO_POSICION"
+
+# ==========================================================
 # CONTROL PI Y PERFILES DINAMICOS
 # ==========================================================
 
@@ -829,6 +960,11 @@ def iniciar():
                 mover_motor(0)
                 potencia_actual = 0.0
                 print("\n>>> PARO DE EMERGENCIA ACTIVADO (X) <<<")
+                continue
+
+            if linea == "PENDULO":
+                ejecutar_modo_pendulo()
+                limpiar_buffer_serial()
                 continue
 
             if linea == "CAL":
