@@ -254,9 +254,17 @@ class VentanaPrincipal(QMainWindow):
         )
         self.boton_homing.clicked.connect(self.homing)
 
+        self.boton_pendulo = QPushButton(
+            "Modo péndulo (180° → 0°)"
+        )
+        self.boton_pendulo.clicked.connect(
+            self.ejecutar_modo_pendulo
+        )
+
         posicion_layout.addWidget(self.angulo)
         posicion_layout.addWidget(self.boton_posicion)
         posicion_layout.addWidget(self.boton_homing)
+        posicion_layout.addWidget(self.boton_pendulo)
 
         grupo_posicion.setLayout(posicion_layout)
         controles_layout.addWidget(grupo_posicion)
@@ -492,7 +500,7 @@ class VentanaPrincipal(QMainWindow):
             pen=pg.mkPen("#00bfff", width=2, style=Qt.PenStyle.DashLine),
             name="Torque objetivo (N·m)"
         )
-        self.curva_corriente = pg.PlotCurveItem(
+        self.curva_corriente = self.grafica_torque.plot(
             pen=pg.mkPen("#ffaa00", width=2),
             name="Corriente (A)"
         )
@@ -561,6 +569,7 @@ class VentanaPrincipal(QMainWindow):
         self.indicador_corriente = QLabel("Corriente: 0.000 A")
         self.indicador_torque = QLabel("Torque: 0.0000 N·m")
         self.indicador_torque_obj = QLabel("Torque obj.: 0.0000 N·m")
+        self.indicador_torque_pendulo = QLabel("Torque péndulo: 0.0000 N·m")
 
         self.indicadores = [
             self.indicador_modo,
@@ -572,6 +581,7 @@ class VentanaPrincipal(QMainWindow):
             self.indicador_corriente,
             self.indicador_torque,
             self.indicador_torque_obj,
+            self.indicador_torque_pendulo,
         ]
 
         for indicador in self.indicadores:
@@ -592,6 +602,7 @@ class VentanaPrincipal(QMainWindow):
         estado_layout.addWidget(self.indicador_corriente, 1, 1)
         estado_layout.addWidget(self.indicador_torque, 1, 2)
         estado_layout.addWidget(self.indicador_torque_obj, 1, 3)
+        estado_layout.addWidget(self.indicador_torque_pendulo, 1, 4)
 
         grupo_estado.setLayout(estado_layout)
         principal.addWidget(grupo_estado)
@@ -873,6 +884,7 @@ class VentanaPrincipal(QMainWindow):
         self.indicador_corriente.setText("Corriente: 0.000 A")
         self.indicador_torque.setText("Torque: 0.0000 N·m")
         self.indicador_torque_obj.setText("Torque obj.: 0.0000 N·m")
+        self.indicador_torque_pendulo.setText("Torque péndulo: 0.0000 N·m")
 
     def closeEvent(self, evento):
 
@@ -928,7 +940,7 @@ class VentanaPrincipal(QMainWindow):
         self.preparar_modo_velocidad("P")
 
     # ======================================================
-    # CONTROL DE POSICION
+    # CONTROL DE POSICION Y MODO PENDULO
     # ======================================================
 
     def ir_a_posicion(self):
@@ -964,6 +976,12 @@ class VentanaPrincipal(QMainWindow):
                 400,
                 lambda: self.controlador.enviar_comando("C")
             )
+
+    def ejecutar_modo_pendulo(self):
+
+        self.en_modo_graficas = False
+        self.en_modo_posicion = True
+        self.controlador.iniciar_modo_pendulo()
 
     # ======================================================
     # CALIBRACION Y CONTROL DE TORQUE (PI)
@@ -1122,6 +1140,7 @@ class VentanaPrincipal(QMainWindow):
         corriente = datos.get("corriente", 0)
         torque = datos.get("torque", 0)
         torque_obj = datos.get("torque_objetivo", 0)
+        torque_pendulo = datos.get("torque_pendulo", 0.0)
         modo = datos.get("modo", "desconocido")
 
         self.indicador_modo.setText(
@@ -1158,6 +1177,10 @@ class VentanaPrincipal(QMainWindow):
 
         self.indicador_torque_obj.setText(
             f"Torque obj.: {torque_obj:.4f} N·m"
+        )
+
+        self.indicador_torque_pendulo.setText(
+            f"Torque péndulo: {torque_pendulo:.4f} N·m"
         )
 
     # ======================================================
