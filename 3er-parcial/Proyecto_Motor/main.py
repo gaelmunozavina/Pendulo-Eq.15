@@ -80,6 +80,7 @@ class VentanaPrincipal(QMainWindow):
         self.tiempo_inicio = time.time()
         self.en_modo_graficas = False
         self.en_modo_posicion = True
+        self.vista_graficas_idx = 0
 
         # Buffer gráfica de velocidad / perfiles
         self.datos_tiempo = deque(maxlen=MAX_PUNTOS)
@@ -94,6 +95,8 @@ class VentanaPrincipal(QMainWindow):
         self.tel_corriente = deque(maxlen=MAX_PUNTOS)
         self.tel_torque_real = deque(maxlen=MAX_PUNTOS)
         self.tel_torque_obj = deque(maxlen=MAX_PUNTOS)
+        self.tel_torque_esperado = deque(maxlen=MAX_PUNTOS)
+        self.tel_torque_obtenido = deque(maxlen=MAX_PUNTOS)
 
         self.crear_interfaz()
         self.aplicar_estilos()
@@ -394,13 +397,30 @@ class VentanaPrincipal(QMainWindow):
         panel_derecho = QWidget()
         derecho_layout = QVBoxLayout(panel_derecho)
         derecho_layout.setContentsMargins(4, 4, 4, 4)
-        derecho_layout.setSpacing(8)
+        derecho_layout.setSpacing(6)
+
+        barra_graficas = QHBoxLayout()
+        self.boton_vista_graficas = QPushButton("Vista: Ambas gráficas")
+        self.boton_vista_graficas.clicked.connect(
+            self.ciclar_vista_graficas
+        )
+
+        self.boton_limpiar_graficas = QPushButton("Limpiar gráficas")
+        self.boton_limpiar_graficas.clicked.connect(
+            self.limpiar_graficas
+        )
+
+        barra_graficas.addStretch()
+        barra_graficas.addWidget(self.boton_vista_graficas)
+        barra_graficas.addWidget(self.boton_limpiar_graficas)
+        derecho_layout.addLayout(barra_graficas)
 
         # Gráfica 1: Respuesta en RPM / Perfiles dinámicos
         grupo_grafica = QGroupBox(
             "RESPUESTA DEL MOTOR EN TIEMPO REAL (RPM)"
         )
         grafica_layout = QVBoxLayout()
+        grafica_layout.setContentsMargins(6, 8, 6, 6)
 
         self.grafica = pg.PlotWidget()
         self.grafica.setBackground("#151a23")
@@ -419,14 +439,17 @@ class VentanaPrincipal(QMainWindow):
             "Tiempo",
             units="s"
         )
-        self.grafica.addLegend()
+        self.grafica.enableAutoRange(axis="y", enable=True)
+        self.grafica.setMouseEnabled(x=True, y=True)
+        leyenda_rpm = self.grafica.addLegend(offset=(10, 5))
+        leyenda_rpm.setBrush(pg.mkBrush(21, 26, 35, 200))
 
         self.curva_objetivo = self.grafica.plot(
-            pen=pg.mkPen("#00bfff", width=2),
+            pen=pg.mkPen("#00bfff", width=2.2),
             name="RPM objetivo"
         )
         self.curva_real = self.grafica.plot(
-            pen=pg.mkPen("#00ff88", width=2),
+            pen=pg.mkPen("#00ff88", width=2.2),
             name="RPM reales"
         )
         self.curva_cero = self.grafica.plot(
@@ -462,6 +485,7 @@ class VentanaPrincipal(QMainWindow):
             "CORRIENTE Y TORQUE EN TIEMPO REAL"
         )
         grafica_torque_layout = QVBoxLayout()
+        grafica_torque_layout.setContentsMargins(6, 8, 6, 6)
 
         self.grafica_torque = pg.PlotWidget()
         self.grafica_torque.setBackground("#151a23")
@@ -485,9 +509,13 @@ class VentanaPrincipal(QMainWindow):
             "Corriente",
             units="A"
         )
-        self.grafica_torque.addLegend()
+        self.grafica_torque.enableAutoRange(axis="y", enable=True)
+        self.grafica_torque.setMouseEnabled(x=True, y=True)
+        leyenda_tq = self.grafica_torque.addLegend(offset=(10, 5))
+        leyenda_tq.setBrush(pg.mkBrush(21, 26, 35, 200))
 
         self.view_corriente = pg.ViewBox()
+        self.view_corriente.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
         self.grafica_torque.scene().addItem(self.view_corriente)
         self.grafica_torque.getAxis("right").linkToView(self.view_corriente)
         self.view_corriente.setXLink(self.grafica_torque)
@@ -500,11 +528,20 @@ class VentanaPrincipal(QMainWindow):
             pen=pg.mkPen("#00bfff", width=2, style=Qt.PenStyle.DashLine),
             name="Torque objetivo (N·m)"
         )
-        self.curva_corriente = self.grafica_torque.plot(
-            pen=pg.mkPen("#ffaa00", width=2),
+        self.curva_torque_esperado = self.grafica_torque.plot(
+            pen=pg.mkPen("#ff66cc", width=2, style=Qt.PenStyle.DashLine),
+            name="Torque esperado (N·m)"
+        )
+        self.curva_torque_obtenido = self.grafica_torque.plot(
+            pen=pg.mkPen("#33ffcc", width=2.2),
+            name="Torque obtenido (N·m)"
+        )
+        self.curva_corriente = pg.PlotCurveItem(
+            pen=pg.mkPen("#ffaa00", width=2.2),
             name="Corriente (A)"
         )
         self.view_corriente.addItem(self.curva_corriente)
+        leyenda_tq.addItem(self.curva_corriente, "Corriente (A)")
 
         self.grafica_torque.getViewBox().sigResized.connect(
             self._sincronizar_eje_corriente
@@ -516,9 +553,9 @@ class VentanaPrincipal(QMainWindow):
         splitter_graficas = QSplitter(Qt.Orientation.Vertical)
         splitter_graficas.addWidget(grupo_grafica)
         splitter_graficas.addWidget(grupo_grafica_torque)
-        splitter_graficas.setSizes([260, 260])
+        splitter_graficas.setSizes([280, 320])
 
-        derecho_layout.addWidget(splitter_graficas, 4)
+        derecho_layout.addWidget(splitter_graficas, 5)
 
         # MONITOR
 
@@ -527,8 +564,8 @@ class VentanaPrincipal(QMainWindow):
 
         self.monitor = QTextEdit()
         self.monitor.setReadOnly(True)
-        self.monitor.setMinimumHeight(90)
-        self.monitor.setMaximumHeight(170)
+        self.monitor.setMinimumHeight(85)
+        self.monitor.setMaximumHeight(150)
 
         monitor_layout.addWidget(self.monitor)
         grupo_monitor.setLayout(monitor_layout)
@@ -608,13 +645,63 @@ class VentanaPrincipal(QMainWindow):
         principal.addWidget(grupo_estado)
 
     def _sincronizar_eje_corriente(self):
+        if not hasattr(self, "view_corriente"):
+            return
+        vb_principal = self.grafica_torque.getViewBox()
         self.view_corriente.setGeometry(
-            self.grafica_torque.getViewBox().sceneBoundingRect()
+            vb_principal.sceneBoundingRect()
         )
         self.view_corriente.linkedViewChanged(
-            self.grafica_torque.getViewBox(),
+            vb_principal,
             self.view_corriente.XAxis
         )
+
+    def ciclar_vista_graficas(self):
+        self.vista_graficas_idx = (self.vista_graficas_idx + 1) % 3
+        grupo_rpm = self.grafica.parentWidget()
+        grupo_tq = self.grafica_torque.parentWidget()
+
+        if self.vista_graficas_idx == 0:
+            grupo_rpm.setVisible(True)
+            grupo_tq.setVisible(True)
+            self.boton_vista_graficas.setText("Vista: Ambas gráficas")
+        elif self.vista_graficas_idx == 1:
+            grupo_rpm.setVisible(True)
+            grupo_tq.setVisible(False)
+            self.boton_vista_graficas.setText("Vista: Solo RPM")
+        else:
+            grupo_rpm.setVisible(False)
+            grupo_tq.setVisible(True)
+            self.boton_vista_graficas.setText("Vista: Solo Torque/Corriente")
+
+        QTimer.singleShot(30, self._sincronizar_eje_corriente)
+
+    def limpiar_graficas(self):
+        self.datos_tiempo.clear()
+        self.datos_objetivo.clear()
+        self.datos_reales.clear()
+        self.datos_cero.clear()
+        self.datos_tope_sup.clear()
+        self.datos_tope_inf.clear()
+
+        self.tel_tiempo.clear()
+        self.tel_corriente.clear()
+        self.tel_torque_real.clear()
+        self.tel_torque_obj.clear()
+        self.tel_torque_esperado.clear()
+        self.tel_torque_obtenido.clear()
+
+        self.curva_objetivo.setData([], [])
+        self.curva_real.setData([], [])
+        self.curva_cero.setData([], [])
+        self.curva_sup.setData([], [])
+        self.curva_inf.setData([], [])
+
+        self.curva_torque_real.setData([], [])
+        self.curva_torque_obj.setData([], [])
+        self.curva_torque_esperado.setData([], [])
+        self.curva_torque_obtenido.setData([], [])
+        self.curva_corriente.setData([], [])
 
     # ======================================================
     # AJUSTE AUTOMATICO SEGUN TAMAÑO DE PANTALLA
@@ -830,10 +917,7 @@ class VentanaPrincipal(QMainWindow):
             self.en_modo_graficas = False
             self.en_modo_posicion = True
             self.tiempo_inicio = time.time()
-            self.tel_tiempo.clear()
-            self.tel_corriente.clear()
-            self.tel_torque_real.clear()
-            self.tel_torque_obj.clear()
+            self.limpiar_graficas()
 
             self.estado.setText(
                 f"ESP32 CONECTADO: {seleccion}"
@@ -1068,6 +1152,8 @@ class VentanaPrincipal(QMainWindow):
         self.tel_corriente.append(corriente)
         self.tel_torque_real.append(torque)
         self.tel_torque_obj.append(torque_obj)
+        self.tel_torque_esperado.append(torque_obj)
+        self.tel_torque_obtenido.append(torque)
 
     # ======================================================
     # ACTUALIZACION DE GRAFICAS
@@ -1099,9 +1185,9 @@ class VentanaPrincipal(QMainWindow):
                 list(self.datos_tope_inf)
             )
             self.grafica.setXRange(
-                max(0, tiempo_rpm[-1] - 25),
-                max(25, tiempo_rpm[-1]),
-                padding=0
+                max(0.0, tiempo_rpm[-1] - 25.0),
+                max(25.0, tiempo_rpm[-1]),
+                padding=0.02
             )
 
         if self.tel_tiempo:
@@ -1115,15 +1201,23 @@ class VentanaPrincipal(QMainWindow):
                 tiempo_tel,
                 list(self.tel_torque_obj)
             )
+            self.curva_torque_esperado.setData(
+                tiempo_tel,
+                list(self.tel_torque_esperado)
+            )
+            self.curva_torque_obtenido.setData(
+                tiempo_tel,
+                list(self.tel_torque_obtenido)
+            )
             self.curva_corriente.setData(
                 tiempo_tel,
                 list(self.tel_corriente)
             )
             self._sincronizar_eje_corriente()
             self.grafica_torque.setXRange(
-                max(0, tiempo_tel[-1] - 25),
-                max(25, tiempo_tel[-1]),
-                padding=0
+                max(0.0, tiempo_tel[-1] - 25.0),
+                max(25.0, tiempo_tel[-1]),
+                padding=0.02
             )
 
     # ======================================================
