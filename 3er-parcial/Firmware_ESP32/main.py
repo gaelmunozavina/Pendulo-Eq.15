@@ -54,9 +54,11 @@ FILTRO_CORRIENTE_ALPHA = 0.25        # Suavizado exponencial (0 < alpha <= 1)
 BANDA_MUERTA_CORRIENTE_A = 0.020     # [A] limpia ruido residual en reposo
 BANDA_MUERTA_TORQUE_NM = 0.0010      # [N*m] banda muerta pequeña de torque
 INVERTIR_SIGNO_CORRIENTE = False
+INVERTIR_SALIDA_TORQUE = False       # Cambia a True si el lazo PI empuja al lado contrario
+CORRIENTE_MAX_SEGURIDAD_A = 4.50     # Corte preventivo ante sobrecarga/atasco
 INTERVALO_TELEMETRIA_MS = 200
 
-# Parámetros de Torque y Lazo PI de Corriente (Clase 1 y Clase 2)
+# Parámetros de Torque y Lazo PI de Corriente
 KT_NM_POR_A = 0.050                  # Constante de torque [N*m / A]
 KP_CORRIENTE = 45.0
 KI_CORRIENTE = 180.0
@@ -67,6 +69,10 @@ PERIODO_CONTROL_TORQUE_MS = 10
 ANGULO_PENDULO_ABAJO = 180.0
 RANGO_BALANCEO_PENDULO_DEG = 20.0   # Oscila entre 160° y 200° (±20° en torno a 180°)
 CICLOS_BALANCEO_PENDULO = 3
+TIEMPO_ESTABILIZAR_ABAJO_MS = 600    # Pausa para asentar en 180° antes y después de oscilar
+MASA_PENDULO_KG = 0.100             # Masa estimada del brazo/objeto [kg]
+LONGITUD_PENDULO_M = 0.150          # Distancia al centro de masa [m]
+GRAVEDAD_MPS2 = 9.81
 
 # ==========================================================
 # INICIALIZACION DE HARDWARE
@@ -102,6 +108,7 @@ rpm_filtrada = 0.0
 rpm_objetivo_suavizada = 0.0
 corriente_filtrada = 0.0
 ultimo_voltaje_pin = OFFSET_VOLTAJE_REPOSO
+ultimo_envio_sensores = 0
 
 modo_torque_activo = False
 torque_objetivo_nm = 0.0
@@ -262,6 +269,7 @@ def leer_corriente_y_voltaje(muestras=MUESTRAS_LECTURA_CORRIENTE):
 
 def actualizar_control_torque_pi():
     global integral_corriente, ultimo_control_torque_ms
+    global modo_torque_activo, torque_objetivo_nm
 
     if not modo_torque_activo:
         return
@@ -279,6 +287,15 @@ def actualizar_control_torque_pi():
         return
 
     _, i_medida, _ = leer_corriente_y_voltaje(MUESTRAS_LECTURA_CORRIENTE)
+
+    if abs(i_medida) > CORRIENTE_MAX_SEGURIDAD_A:
+        modo_torque_activo = False
+        torque_objetivo_nm = 0.0
+        integral_corriente = 0.0
+        mover_motor(0)
+        print(f"[SEGURIDAD] Corriente limite excedida ({i_medida:.2f} A). Torque detenido.")
+        return
+
     corriente_objetivo = torque_objetivo_nm / KT_NM_POR_A
     error_corriente = corriente_objetivo - i_medida
 
@@ -289,7 +306,26 @@ def actualizar_control_torque_pi():
         integral_corriente = -INTEGRAL_CORRIENTE_MAX
 
     cmd_pct = (KP_CORRIENTE * error_corriente) + (KI_CORRIENTE * integral_corriente)
+    if INVERTIR_SALIDA_TORQUE:
+        cmd_pct = -cmd_pct
+
     mover_motor(cmd_pct)
+
+def emitir_telemetria_actual(tobj_override=None):
+    global ultimo_envio_sensores
+    v_pin, i_filt, t_limpio = leer_corriente_y_voltaje(MUESTRAS_LECTURA_CORRIENTE)
+    if tobj_override is not None:
+        tobj_rep = float(tobj_override)
+    else:
+        tobj_rep = torque_objetivo_nm if modo_torque_activo else 0.0
+    ultimo_envio_sensores = time.ticks_ms()
+    print(
+        f"VOLT:{v_pin:.3f} "
+        f"CURR:{i_filt:.3f} "
+        f"TORQ:{t_limpio:.4f} "
+        f"TOBJ:{tobj_rep:.4f}"
+    )
+    return v_pin, i_filt, t_limpio
 
 def sensor_detecta():
     DETECTA_EN = 0
@@ -522,34 +558,48 @@ def ir_a_posicion(objetivo):
     print(f"Posicion final con memoria: {posicion_estimada:.1f} grados (Caratula reloj: {posicion_estimada % 360.0:.1f} grados)")
 
 # ==========================================================
-# MODO PENDULO (BALANCEO EN 180 DEG Y SUBIDA A 0 DEG)
+# MODO PENDULO (ESTABILIZACION ABAJO, OSCILACION Y SUBIDA A 0°)
 # ==========================================================
 
-def _cancelado_por_serial():
+def calcular_torque_esperado_pendulo(angulo_deg):
+    theta_rad = math.radians(angulo_deg - ANGULO_PENDULO_ABAJO)
+    return MASA_PENDULO_KG * GRAVEDAD_MPS2 * LONGITUD_PENDULO_M * math.sin(theta_rad)
+
+def _revisar_comando_pendulo():
     cmd = leer_linea_serial()
     if cmd in ("X", "STOP", "S"):
         mover_motor(0)
-        return True
-    return False
+        return "CANCELAR"
+    return cmd
 
 def _ir_a_angulo_pendulo(angulo_obj, pot_max=40.0, tol_deg=2.0, timeout_ms=9000):
     global posicion_estimada
     t0 = time.ticks_ms()
+    t_tel = time.ticks_ms()
     ultimo_sentido = 0
 
     while True:
-        if _cancelado_por_serial():
-            return False
+        cmd = _revisar_comando_pendulo()
+        if cmd == "CANCELAR":
+            return False, None
         if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
             mover_motor(0)
-            return False
+            return False, cmd
 
         posicion_estimada = calcular_grados_absolutos()
+        tau_esp = calcular_torque_esperado_pendulo(posicion_estimada)
+
+        if time.ticks_diff(time.ticks_ms(), t_tel) >= INTERVALO_TELEMETRIA_MS:
+            t_tel = time.ticks_ms()
+            print(f"POS:{posicion_estimada:.1f}")
+            print(f"PEND_ESP:{tau_esp:.4f}")
+            emitir_telemetria_actual(tobj_override=tau_esp)
+
         error = angulo_obj - posicion_estimada
         if abs(error) <= tol_deg:
             frenar_motor(ultimo_sentido * SENTIDO_GIRO_POS)
             mover_motor(0)
-            return True
+            return True, cmd
 
         abs_err = abs(error)
         if abs_err > 60.0:
@@ -568,36 +618,74 @@ def _ir_a_angulo_pendulo(angulo_obj, pot_max=40.0, tol_deg=2.0, timeout_ms=9000)
         mover_motor_pos(pot)
         time.sleep_ms(15)
 
+def _estabilizar_en_abajo(duracion_ms=TIEMPO_ESTABILIZAR_ABAJO_MS):
+    global posicion_estimada
+    mover_motor(0)
+    t_ini = time.ticks_ms()
+    t_tel = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), t_ini) < duracion_ms:
+        cmd = _revisar_comando_pendulo()
+        if cmd == "CANCELAR":
+            return False
+        posicion_estimada = calcular_grados_absolutos()
+        error = ANGULO_PENDULO_ABAJO - posicion_estimada
+        if abs(error) > 2.5:
+            pot = 32.0 if error > 0 else -32.0
+            mover_motor_pos(pot)
+            time.sleep_ms(15)
+            mover_motor(0)
+        tau_esp = calcular_torque_esperado_pendulo(posicion_estimada)
+        if time.ticks_diff(time.ticks_ms(), t_tel) >= INTERVALO_TELEMETRIA_MS:
+            t_tel = time.ticks_ms()
+            print(f"POS:{posicion_estimada:.1f}")
+            print(f"PEND_ESP:{tau_esp:.4f}")
+            emitir_telemetria_actual(tobj_override=tau_esp)
+        time.sleep_ms(20)
+    mover_motor(0)
+    return True
+
 def ejecutar_modo_pendulo():
     global posicion_estimada, modo_actual, modo_torque_activo
     global torque_estimado_pendulo, corriente_pico_pendulo
 
     modo_torque_activo = False
+    modo_actual = "MODO_PENDULO"
     mover_motor(0)
     time.sleep_ms(150)
 
-    print("[PENDULO] Paso 1: Bajando objeto a la parte inferior (180.0 deg)...")
-    if not _ir_a_angulo_pendulo(ANGULO_PENDULO_ABAJO, pot_max=38.0, tol_deg=2.0, timeout_ms=10000):
+    print("[PENDULO] Paso 1: Bajando a la parte inferior (180.0 deg)...")
+    ok_bajada, cmd_pend = _ir_a_angulo_pendulo(
+        ANGULO_PENDULO_ABAJO, pot_max=38.0, tol_deg=2.0, timeout_ms=10000
+    )
+    if not ok_bajada:
         print("[PENDULO] Detenido o timeout al bajar a 180.0 deg.")
-        return
+        modo_actual = "MODO_POSICION"
+        return cmd_pend
 
-    time.sleep_ms(250)
+    print("[PENDULO] Estabilizando en la parte inferior (180.0 deg)...")
+    if not _estabilizar_en_abajo(TIEMPO_ESTABILIZAR_ABAJO_MS):
+        modo_actual = "MODO_POSICION"
+        return "CANCELAR"
+
     ang_izq = ANGULO_PENDULO_ABAJO - RANGO_BALANCEO_PENDULO_DEG
     ang_der = ANGULO_PENDULO_ABAJO + RANGO_BALANCEO_PENDULO_DEG
 
     muestras_torq = []
     max_corr = 0.0
+    t_tel = time.ticks_ms()
 
-    print(f"[PENDULO] Paso 2: Balanceando {CICLOS_BALANCEO_PENDULO} ciclos ({ang_izq:.0f}..{ang_der:.0f} deg)...")
+    print(f"[PENDULO] Paso 2: Oscilando/equilibrando abajo {CICLOS_BALANCEO_PENDULO} ciclos ({ang_izq:.0f}..{ang_der:.0f} deg)...")
 
     for ciclo in range(1, CICLOS_BALANCEO_PENDULO + 1):
         print(f"[PENDULO] Ciclo {ciclo}/{CICLOS_BALANCEO_PENDULO}")
         for destino in (ang_izq, ang_der):
             t_osc = time.ticks_ms()
             while True:
-                if _cancelado_por_serial():
-                    print("[PENDULO] Cancelado durante el balanceo.")
-                    return
+                cmd = _revisar_comando_pendulo()
+                if cmd == "CANCELAR":
+                    print("[PENDULO] Cancelado durante la oscilacion.")
+                    modo_actual = "MODO_POSICION"
+                    return "CANCELAR"
                 if time.ticks_diff(time.ticks_ms(), t_osc) > 3500:
                     break
 
@@ -606,11 +694,19 @@ def ejecutar_modo_pendulo():
                 if abs(error) <= 2.5:
                     break
 
+                tau_esp = calcular_torque_esperado_pendulo(posicion_estimada)
                 _, corr_f, torq_f = leer_corriente_y_voltaje(8)
                 if abs(corr_f) > max_corr:
                     max_corr = abs(corr_f)
                 if abs(torq_f) > 0.0:
                     muestras_torq.append(abs(torq_f))
+
+                if time.ticks_diff(time.ticks_ms(), t_tel) >= INTERVALO_TELEMETRIA_MS:
+                    t_tel = time.ticks_ms()
+                    print(f"POS:{posicion_estimada:.1f}")
+                    print(f"PEND_ESP:{tau_esp:.4f}")
+                    print(f"PEND_TAU:{torq_f:.4f}")
+                    emitir_telemetria_actual(tobj_override=tau_esp)
 
                 pot = 38.0 if abs(error) > 10.0 else 33.0
                 if error < 0:
@@ -618,8 +714,17 @@ def ejecutar_modo_pendulo():
                 mover_motor_pos(pot)
                 time.sleep_ms(20)
 
-    mover_motor(0)
-    time.sleep_ms(250)
+    print("[PENDULO] Regresando y estabilizando en 180.0 deg antes de subir...")
+    ok_regreso, cmd_reg = _ir_a_angulo_pendulo(
+        ANGULO_PENDULO_ABAJO, pot_max=36.0, tol_deg=2.0, timeout_ms=8000
+    )
+    if ok_regreso:
+        if not _estabilizar_en_abajo(TIEMPO_ESTABILIZAR_ABAJO_MS):
+            modo_actual = "MODO_POSICION"
+            return "CANCELAR"
+    elif cmd_reg is None and _revisar_comando_pendulo() == "CANCELAR":
+        modo_actual = "MODO_POSICION"
+        return "CANCELAR"
 
     if muestras_torq:
         torque_estimado_pendulo = sum(muestras_torq) / len(muestras_torq)
@@ -627,15 +732,20 @@ def ejecutar_modo_pendulo():
         torque_estimado_pendulo = max_corr * abs(KT_NM_POR_A)
 
     corriente_pico_pendulo = max_corr
+    tau_esp_final = calcular_torque_esperado_pendulo(posicion_estimada)
 
     print(
-        f"[PENDULO] Torque estimado = {torque_estimado_pendulo:.4f} N*m | "
+        f"[PENDULO] Torque esperado = {tau_esp_final:.4f} N*m | "
+        f"Torque obtenido = {torque_estimado_pendulo:.4f} N*m | "
         f"Corriente pico = {corriente_pico_pendulo:.3f} A"
     )
+    print(f"PEND_ESP:{tau_esp_final:.4f}")
     print(f"PEND_TAU:{torque_estimado_pendulo:.4f}")
+    emitir_telemetria_actual(tobj_override=tau_esp_final)
 
-    print("[PENDULO] Paso 3: Subiendo objeto hasta el punto superior (0.0 deg)...")
-    if _ir_a_angulo_pendulo(0.0, pot_max=45.0, tol_deg=2.0, timeout_ms=10000):
+    print("[PENDULO] Paso 3: Subiendo hasta el punto mas alto (0.0 deg)...")
+    ok_subida, cmd_sub = _ir_a_angulo_pendulo(0.0, pot_max=45.0, tol_deg=2.0, timeout_ms=10000)
+    if ok_subida:
         posicion_estimada = calcular_grados_absolutos()
         print(f"POS:{posicion_estimada:.1f}")
         print("[PENDULO] Completado en 0.0 deg (parte superior).")
@@ -643,6 +753,7 @@ def ejecutar_modo_pendulo():
         print("[PENDULO] No se completo la subida a 0.0 deg.")
 
     modo_actual = "MODO_POSICION"
+    return cmd_sub
 
 # ==========================================================
 # CONTROL PI Y PERFILES DINAMICOS
@@ -930,6 +1041,7 @@ def ejecutar_perfil_grafica(perfil):
 def iniciar():
     global modo_actual, potencia_actual, modo_torque_activo
     global torque_objetivo_nm, integral_corriente, KT_NM_POR_A, ultimo_control_torque_ms
+    global ultimo_envio_sensores
 
     mover_motor(0)
     time.sleep_ms(500)
@@ -963,8 +1075,14 @@ def iniciar():
                 continue
 
             if linea == "PENDULO":
-                ejecutar_modo_pendulo()
+                res_pend = ejecutar_modo_pendulo()
                 limpiar_buffer_serial()
+                if res_pend == "CANCELAR":
+                    modo_torque_activo = False
+                    torque_objetivo_nm = 0.0
+                    integral_corriente = 0.0
+                    potencia_actual = 0.0
+                    print("\n>>> PARO DE EMERGENCIA ACTIVADO (X) <<<")
                 continue
 
             if linea == "CAL":
@@ -1094,15 +1212,7 @@ def iniciar():
         if modo_actual != "MODO_GRAFICAS":
             ahora_ms = time.ticks_ms()
             if time.ticks_diff(ahora_ms, ultimo_envio_sensores) >= INTERVALO_TELEMETRIA_MS:
-                ultimo_envio_sensores = ahora_ms
-                v_pin, i_filt, t_limpio = leer_corriente_y_voltaje(MUESTRAS_LECTURA_CORRIENTE)
-                tobj_rep = torque_objetivo_nm if modo_torque_activo else 0.0
-                print(
-                    f"VOLT:{v_pin:.3f} "
-                    f"CURR:{i_filt:.3f} "
-                    f"TORQ:{t_limpio:.4f} "
-                    f"TOBJ:{tobj_rep:.4f}"
-                )
+                emitir_telemetria_actual()
 
         time.sleep_ms(5)
 
